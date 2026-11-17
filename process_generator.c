@@ -411,16 +411,20 @@ int main(int argc, char * argv[])
             sent++;
         }
 
-        /* Tell the scheduler how far the generator has progressed. */
-        ipc_set_generator_progress(
-            sent < processCount ? now : INT_MAX);
+        /* Semaphore up(): tell the scheduler that second `now` is completely handled. */
+        ipc_announce_time(now);
 
         if (sent < processCount)
             usleep(1000);
     }
 
-    /* Wait until the scheduler has finished all processes. */
-    waitpid(schedulerPid, NULL, 0);
+    /* Wait until the scheduler has finished all processes. Keep announcing every new
+       second meanwhile, so the scheduler never blocks on the semaphore. */
+    while (waitpid(schedulerPid, NULL, WNOHANG) == 0)
+    {
+        ipc_announce_time(getClk());
+        usleep(1000);
+    }
 
     // 7. Clear IPC resources and the clock resources (destroyClk(true) stops the whole simulation).
     ipc_destroy();
