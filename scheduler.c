@@ -13,8 +13,6 @@
 #include "headers.h"   // clock functions (initClk, getClk, destroyClk) + stdio/stdlib/unistd/signal
 #include "common.h"    // SchedulerConfig, ProcessInfo, ResourceInfo, algorithm numbers
 #include "ipc.h"       // message queue + semaphore helpers, spawn_process / process_stop / process_resume
-#include "logger.h"    // scheduler.log writer
-#include "perf.h"      // scheduler.perf calculator
 
 /* ============================== data structures ============================== */
 
@@ -168,15 +166,6 @@ static int pickNext(int t)                      // best process in the ready que
     return best;
 }
 
-/* ============================== logging helper ============================== */
-
-static void logProcess(int t, PCB *p, LogState state)   // write one started/resumed/stopped line
-{
-    int wait = t - p->info.arrival - p->executed;       // wait = now - arrival - executed
-    log_event(t, p->info.id, state, p->info.arrival, p->info.runtime,
-              p->info.runtime - p->executed, wait);     // remain = runtime - executed
-}
-
 /* ============================== moving a process on/off the CPU ============================== */
 
 static void dispatch(int i, int t)              // give the CPU to process i at second t
@@ -186,12 +175,10 @@ static void dispatch(int i, int t)              // give the CPU to process i at 
     {
         p->pid = spawn_process(p->info.id, p->info.runtime, t);  // fork + exec process.out
         p->started = 1;                         // remember it has been started
-        logProcess(t, p, LOG_STARTED);          // "started"
     }
     else                                        // it already ran before
     {
         process_resume(p->pid);                 // SIGCONT: let the frozen process continue
-        logProcess(t, p, LOG_RESUMED);          // "resumed"
     }
     p->state = RUNNING;                         // it is running now
     running = i;                                // the CPU belongs to it
@@ -201,7 +188,6 @@ static void dispatch(int i, int t)              // give the CPU to process i at 
 static void stopRunning(int t)                  // take the CPU from the running process (preemption / quantum end)
 {
     PCB *p = &pcbs[running];                    // the running process
-    logProcess(t, p, LOG_STOPPED);              // "stopped"
     process_stop(p->pid);                       // SIGUSR1: the process updates its time and freezes
     p->state = READY;                           // it goes back to the Ready state
     p->readySince = t;                          // its aging counter starts from zero
@@ -209,25 +195,21 @@ static void stopRunning(int t)                  // take the CPU from the running
     running = -1;                               // the CPU is free
 }
 
-static void blockRunning(int t, int r)          // the running process asked for resource r which is taken
+static void blockRunning(int r)                 // the running process asked for resource r which is taken
 {
     PCB *p = &pcbs[running];                    // the running process
-    logProcess(t, p, LOG_STOPPED);              // it leaves the CPU: logged as "stopped"
     process_stop(p->pid);                       // freeze the real process (executed/remaining are kept)
     p->state = BLOCKED;                         // it is Blocked (NOT in the ready queue)
     p->blockedOn = r;                           // remember what it waits for
     running = -1;                               // the CPU is free
 }
 
-static void finishRunning(int t)                // the running process has executed all its runtime
+static void finishRunning(void)                 // the running process has executed all its runtime
 {
     PCB *p = &pcbs[running];                    // the running process
     int id;                                     // id sent by the process
     ipc_recv_finish(&id, 1);                    // wait for its "I finished" message (the process notifies us)
     waitpid(p->pid, NULL, 0);                   // reap the child so no zombie stays (we never kill it)
-    int wait = t - p->info.arrival - p->executed;   // wait = TA - runtime
-    log_finished(t, p->info.id, p->info.arrival, p->info.runtime, wait);  // "finished" + TA + WTA
-    perf_record_finish(t, p->info.arrival, p->info.runtime);              // feed scheduler.perf
     p->state = FINISHED;                        // its PCB is no longer needed
     running = -1;                               // the CPU is free
     finishedCount++;                            // one more process done
@@ -351,13 +333,13 @@ static void tick(int t)
         {
             if (!tryCapture(p, running))        // capture comes second; resource taken?
             {
-                blockRunning(t, p->usage[p->nextUsage].resource);   // yes: block the process
+                blockRunning(p->usage[p->nextUsage].resource);      // yes: block the process
                 cpuFreed = 1;
             }
         }
         if (running >= 0 && p->executed == p->info.runtime)         // finish comes last
         {
-            finishRunning(t);
+            finishRunning();
             cpuFreed = 1;
         }
     }
@@ -408,9 +390,6 @@ int main(int argc, char *argv[])
     cfg = config_from_argv(argc, argv);         // algorithm, quantum, context switch, counts
     if (ipc_attach() == -1)                     // connect to the message queue + semaphore
         return 1;
-    if (logger_init("scheduler.log") == -1)     // open scheduler.log
-        return 1;
-    perf_init();                                // reset the statistics
 
     pcbs = calloc(cfg.numProcesses, sizeof(PCB));       // PCB table (zero-filled)
     readyQueue = malloc(cfg.numProcesses * sizeof(int));// ready queue (never holds more than n)
@@ -434,8 +413,6 @@ int main(int argc, char *argv[])
             tick(++lastTick);
     }
 
-    perf_write("scheduler.perf");               // CPU utilisation, Avg WTA, Avg waiting, Std WTA
-    logger_close();                             // close scheduler.log
     for (int i = 0; i < arrivedCount; i++)
         free(pcbs[i].usage);                    // free each process's resource list
     free(pcbs);                                 // free the other tables
