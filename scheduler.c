@@ -1,8 +1,8 @@
 /*
  * scheduler.c - ONE common scheduler for all four algorithms:
  *   1 = SJF (non-preemptive)        2 = Round Robin
- *   3 = Preemptive HPF with priority inheritance and resources
- *   4 = HPF with priority aging and demotion (bonus)
+ *   3 = Preemptive HPF with priority inheritance and resources      (logic in hpf.c)
+ *   4 = HPF with priority aging and demotion (bonus)                (logic in hpf.c)
  *
  * The scheduler is driven by the simulated clock. Every clock second t it does, in this order
  * (the "order of events at the same second" from the project document):
@@ -12,35 +12,11 @@
  */
 #include "headers.h"   // clock functions (initClk, getClk, destroyClk) + stdio/stdlib/unistd/signal
 #include "common.h"    // SchedulerConfig, ProcessInfo, ResourceInfo, algorithm numbers
+#include "pcb.h"       // the PCB shared with hpf.c
 #include "ipc.h"       // message queue + semaphore helpers, spawn_process / process_stop / process_resume
+#include "hpf.h"       // priorities, resources, inheritance, aging (Member 3)
 #include "logger.h"    // scheduler.log writer
 #include "perf.h"      // scheduler.perf calculator
-
-/* ============================== data structures ============================== */
-
-typedef enum { READY, RUNNING, BLOCKED, FINISHED } State;   // the process states
-
-typedef struct                  // ONE use of a resource by a process (one line of resources.txt)
-{
-    int resource;               // index of the resource (see resourceNames[])
-    int capture;                // captured when the process's executed time reaches this
-    int release;                // released when the process's executed time reaches this
-} Usage;
-
-typedef struct                  // the PCB (process control block) - one per process
-{
-    ProcessInfo info;           // id, arrival, runtime, priority (from the generator)
-    State state;                // READY / RUNNING / BLOCKED / FINISHED
-    pid_t pid;                  // pid of the real process (once it has been forked)
-    int started;                // 1 after the first dispatch (to log "started" and not "resumed")
-    int executed;               // seconds of CPU time received so far (remaining = runtime - executed)
-    int readySince;             // second at which it (re)entered the Ready state (used for aging)
-    int blockedOn;              // resource index it waits for (-1 if not blocked)
-    Usage *usage;               // this process's resource usages, sorted by capture time
-    int usageCount;             // how many usages it has
-    int nextUsage;              // index of the next usage it has not captured yet
-    int heldUsage;              // index of the usage it holds now (-1 if it holds nothing)
-} PCB;
 
 /* ============================== global scheduler state ============================== */
 
@@ -59,9 +35,6 @@ static int quantumStart = 0;            // second at which the current RR quantu
 
 static ResourceInfo *resourceLines;     // raw resources.txt lines received from the generator
 static int resourceLineCount = 0;       // how many lines
-static char (*resourceNames)[MAX_RES_NAME]; // distinct resource names; position = resource index
-static int *resourceHolder;             // resourceHolder[r] = pcb index holding resource r (-1 = free)
-static int resourceKinds = 0;           // number of distinct resources seen
 
 /* ============================== ready queue ============================== */
 
@@ -84,56 +57,6 @@ static void rqRemove(int i)                     // remove process i from the rea
     }
 }
 
-/* ============================== resources ============================== */
-
-static int resourceIndex(const char *name)      // turn a resource name ("x", "r1") into an index
-{
-    for (int r = 0; r < resourceKinds; r++)     // already known?
-        if (strcmp(resourceNames[r], name) == 0)
-            return r;                           // yes: reuse its index
-    strcpy(resourceNames[resourceKinds], name); // no: register it (names are at most 15 chars)
-    resourceHolder[resourceKinds] = -1;         // a new resource starts free
-    return resourceKinds++;                     // return its index, then count it
-}
-
-/* ============================== priorities ============================== */
-
-static int ownPriority(PCB *p, int t)           // priority without inheritance (0 = highest, 10 = lowest)
-{
-    int priority = p->info.priority;            // the original priority
-    if (cfg.algorithm == ALGO_HPF_AGING && p->state == READY)   // bonus: only READY processes age
-    {
-        int w = t - p->readySince;              // consecutive seconds spent in the Ready state
-        if (w >= 20)                            // nothing changes during the first 19 seconds
-        {
-            int bonus = (w - 20) / 5 + 1;       // +1 at 20 s, then +1 every additional 5 s (integer floor)
-            priority -= bonus;                  // a smaller number = a better priority
-            if (priority < 0)
-                priority = 0;                   // the effective priority never goes below 0
-        }
-    }
-    return priority;
-}
-
-static int inheritedPriority(PCB *p)            // best priority among the processes waiting for p's resource
-{
-    int best = 11;                              // 11 = "nothing inherited" (worse than any real priority)
-    if (p->heldUsage < 0)                       // p holds no resource -> nothing to inherit
-        return best;
-    int r = p->usage[p->heldUsage].resource;    // the resource p holds
-    for (int i = 0; i < arrivedCount; i++)      // look at every process...
-        if (pcbs[i].state == BLOCKED && pcbs[i].blockedOn == r && pcbs[i].info.priority < best)
-            best = pcbs[i].info.priority;       // ...blocked on that resource: keep the best priority
-    return best;
-}
-
-static int effectivePriority(PCB *p, int t)     // the priority used to compare processes
-{
-    int own = ownPriority(p, t);                // original (or aged) priority
-    int inherited = inheritedPriority(p);       // priority inherited through a held resource
-    return inherited < own ? inherited : own;   // the better (smaller) one wins
-}
-
 /* ============================== choosing the next process ============================== */
 
 static int isBetter(int a, int b, int t)        // should process a be chosen instead of process b?
@@ -149,11 +72,7 @@ static int isBetter(int a, int b, int t)        // should process a be chosen in
             return p->info.arrival < q->info.arrival;   // tie: earlier arrival
         return p->info.id < q->info.id;                 // tie: smaller ID
     }
-    int pa = effectivePriority(p, t);           // HPF (with or without aging): compare priorities
-    int pb = effectivePriority(q, t);
-    if (pa != pb)
-        return pa < pb;                         // smaller number = higher priority
-    return p->info.id < q->info.id;             // tie: smaller ID
+    return hpf_is_better(a, b, t);              // HPF (with or without aging): see hpf.c
 }
 
 static int pickNext(int t)                      // best process in the ready queue (-1 if it is empty)
@@ -233,44 +152,6 @@ static void finishRunning(int t)                // the running process has execu
     finishedCount++;                            // one more process done
 }
 
-/* ============================== resource capture / release ============================== */
-
-static int tryCapture(PCB *p, int i)            // p (pcb index i) reaches its capture time
-{
-    int r = p->usage[p->nextUsage].resource;    // the resource it wants
-    if (resourceHolder[r] != -1)                // already held by someone else
-        return 0;                               // -> the caller blocks the process
-    resourceHolder[r] = i;                      // free: p becomes the holder
-    p->heldUsage = p->nextUsage++;              // remember the held usage, move to the next one
-    return 1;                                   // captured
-}
-
-static void releaseResource(PCB *p, int t)      // p reaches its release time
-{
-    int r = p->usage[p->heldUsage].resource;    // the resource p holds
-    p->heldUsage = -1;                          // p holds nothing now (its inherited priority disappears)
-    resourceHolder[r] = -1;                     // the resource is free...
-    int best = -1;                              // ...unless a blocked process gets it right now
-    for (int i = 0; i < arrivedCount; i++)      // find the best waiting process
-    {
-        if (pcbs[i].state != BLOCKED || pcbs[i].blockedOn != r)
-            continue;                           // not waiting for this resource
-        if (best < 0 || pcbs[i].info.priority < pcbs[best].info.priority ||
-            (pcbs[i].info.priority == pcbs[best].info.priority && pcbs[i].info.id < pcbs[best].info.id))
-            best = i;                           // higher priority, or equal priority and smaller ID
-    }
-    if (best >= 0)                              // somebody was waiting
-    {
-        PCB *w = &pcbs[best];                   // the winner
-        resourceHolder[r] = best;               // the resource is transferred directly to it
-        w->heldUsage = w->nextUsage++;          // it now holds that usage
-        w->blockedOn = -1;                      // no longer blocked
-        w->state = READY;                       // it becomes Ready (it must still be selected to run)
-        w->readySince = t;                      // aging counter starts now
-        rqPush(best);                           // back into the ready queue
-    }
-}
-
 /* ============================== arrivals ============================== */
 
 static void loadProcess(const ProcessInfo *info)    // a process message arrived from the generator
@@ -285,27 +166,7 @@ static void loadProcess(const ProcessInfo *info)    // a process message arrived
     p->blockedOn = -1;                          // not blocked
     p->heldUsage = -1;                          // holds nothing
     p->pid = -1;                                // not forked yet
-
-    int count = 0;                              // how many resource lines belong to this process?
-    for (int k = 0; k < resourceLineCount; k++)
-        if (resourceLines[k].processId == info->id)
-            count++;
-    if (count > 0)
-        p->usage = malloc(count * sizeof(Usage));   // room for its usages
-    for (int k = 0; k < resourceLineCount; k++)     // copy them, sorted by capture time (insertion sort)
-    {
-        if (resourceLines[k].processId != info->id)
-            continue;                           // someone else's line
-        Usage u = {resourceIndex(resourceLines[k].name),
-                   resourceLines[k].captureTime, resourceLines[k].releaseTime};
-        int pos = p->usageCount++;              // insert at the end, then move left while earlier is later
-        while (pos > 0 && p->usage[pos - 1].capture > u.capture)
-        {
-            p->usage[pos] = p->usage[pos - 1];
-            pos--;
-        }
-        p->usage[pos] = u;
-    }
+    hpf_load_usages(p, resourceLines, resourceLineCount);   // its resources.txt lines (hpf.c)
     rqPush(i);                                  // the new process joins the END of the ready queue
 }
 
@@ -313,7 +174,6 @@ static void loadProcess(const ProcessInfo *info)    // a process message arrived
 
 static int shouldTakeCpuAway(int t)             // should the running process leave the CPU now?
 {
-    PCB *p = &pcbs[running];                    // the running process
     if (cfg.algorithm == ALGO_RR)               // ----- Round Robin: quantum expiry -----
     {
         if (t - quantumStart < cfg.quantum)
@@ -328,7 +188,7 @@ static int shouldTakeCpuAway(int t)             // should the running process le
     if (cfg.algorithm == ALGO_HPF || cfg.algorithm == ALGO_HPF_AGING)   // ----- HPF: strictly higher priority -----
     {
         int best = pickNext(t);                 // best Ready process
-        return best >= 0 && effectivePriority(&pcbs[best], t) < effectivePriority(p, t);
+        return best >= 0 && hpf_should_preempt(best, running, t);
     }
     return 0;                                   // SJF is non-preemptive
 }
@@ -345,11 +205,15 @@ static void tick(int t)
         PCB *p = &pcbs[running];                // the running process
         p->executed++;                          // it ran for one more second
         if (p->heldUsage >= 0 && p->executed == p->usage[p->heldUsage].release)
-            releaseResource(p, t);              // release comes first
+        {
+            int unblocked = hpf_release(p, t);  // release comes first (the resource may go to a waiter)
+            if (unblocked >= 0)
+                rqPush(unblocked);              // the waiter is Ready again
+        }
         if (p->heldUsage < 0 && p->nextUsage < p->usageCount &&
             p->executed == p->usage[p->nextUsage].capture)
         {
-            if (!tryCapture(p, running))        // capture comes second; resource taken?
+            if (!hpf_try_capture(p, running))   // capture comes second; resource taken?
             {
                 blockRunning(t, p->usage[p->nextUsage].resource);   // yes: block the process
                 cpuFreed = 1;
@@ -415,8 +279,7 @@ int main(int argc, char *argv[])
     pcbs = calloc(cfg.numProcesses, sizeof(PCB));       // PCB table (zero-filled)
     readyQueue = malloc(cfg.numProcesses * sizeof(int));// ready queue (never holds more than n)
     resourceLines = malloc((cfg.numResources + 1) * sizeof(ResourceInfo));
-    resourceNames = malloc((cfg.numResources + 1) * MAX_RES_NAME);
-    resourceHolder = malloc((cfg.numResources + 1) * sizeof(int));
+    hpf_init(cfg.algorithm, pcbs, &arrivedCount, cfg.numResources);   // resource tables (hpf.c)
     for (int k = 0; k < cfg.numResources; k++)          // the generator sent the resource table first
         if (ipc_recv_resource(&resourceLines[resourceLineCount]))
             resourceLineCount++;
@@ -436,13 +299,10 @@ int main(int argc, char *argv[])
 
     perf_write("scheduler.perf");               // CPU utilisation, Avg WTA, Avg waiting, Std WTA
     logger_close();                             // close scheduler.log
-    for (int i = 0; i < arrivedCount; i++)
-        free(pcbs[i].usage);                    // free each process's resource list
+    hpf_cleanup();                              // resource tables + every process's usage list
     free(pcbs);                                 // free the other tables
     free(readyQueue);
     free(resourceLines);
-    free(resourceNames);
-    free(resourceHolder);
     destroyClk(false);                          // detach from the clock; the generator removes IPC and stops everything
     return 0;
 }
