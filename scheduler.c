@@ -15,6 +15,9 @@
 #include "pcb.h"       // the PCB shared with hpf.c
 #include "ipc.h"       // message queue + semaphore helpers, spawn_process / process_stop / process_resume
 #include "hpf.h"       // priorities, resources, inheritance, aging (Member 3)
+#include "readyqueue.h" // the Ready Queue (Member 2)
+#include "sjf.h"       // SJF comparison (Member 2)
+#include "rr.h"        // RR quantum logic (Member 2)
 #include "logger.h"    // scheduler.log writer
 #include "perf.h"      // scheduler.perf calculator
 
@@ -25,62 +28,30 @@ static PCB *pcbs;                       // PCB table, filled in arrival order
 static int arrivedCount = 0;            // how many processes have arrived so far
 static int finishedCount = 0;           // how many processes have finished so far
 
-static int *readyQueue;                 // indexes (into pcbs) of the Ready processes, in insertion order
-static int readyCount = 0;              // number of Ready processes
-
 static int running = -1;                // index of the running process (-1 = CPU idle or switching)
 static int pending = -1;                // process chosen during a context switch (-1 = no switch going on)
 static int dispatchAt = 0;              // second at which the pending process gets the CPU
-static int quantumStart = 0;            // second at which the current RR quantum began
 
 static ResourceInfo *resourceLines;     // raw resources.txt lines received from the generator
 static int resourceLineCount = 0;       // how many lines
-
-/* ============================== ready queue ============================== */
-
-static void rqPush(int i)                       // add process i at the END of the ready queue
-{
-    readyQueue[readyCount++] = i;               // store it and grow the queue
-}
-
-static void rqRemove(int i)                     // remove process i from the ready queue
-{
-    for (int k = 0; k < readyCount; k++)        // look for it
-    {
-        if (readyQueue[k] == i)                 // found at position k
-        {
-            for (int j = k; j < readyCount - 1; j++)
-                readyQueue[j] = readyQueue[j + 1];  // shift the rest left (keeps FIFO order)
-            readyCount--;                       // the queue is one shorter
-            return;                             // done
-        }
-    }
-}
 
 /* ============================== choosing the next process ============================== */
 
 static int isBetter(int a, int b, int t)        // should process a be chosen instead of process b?
 {
-    PCB *p = &pcbs[a], *q = &pcbs[b];           // shortcuts to the two PCBs
     if (cfg.algorithm == ALGO_RR)
-        return 0;                               // FIFO: the first one in the queue is never replaced
+        return rr_is_better(&pcbs[a], &pcbs[b]);    // FIFO (rr.c)
     if (cfg.algorithm == ALGO_SJF)
-    {
-        if (p->info.runtime != q->info.runtime)
-            return p->info.runtime < q->info.runtime;   // shortest total runtime first
-        if (p->info.arrival != q->info.arrival)
-            return p->info.arrival < q->info.arrival;   // tie: earlier arrival
-        return p->info.id < q->info.id;                 // tie: smaller ID
-    }
+        return sjf_is_better(&pcbs[a], &pcbs[b]);   // shortest job first (sjf.c)
     return hpf_is_better(a, b, t);              // HPF (with or without aging): see hpf.c
 }
 
 static int pickNext(int t)                      // best process in the ready queue (-1 if it is empty)
 {
     int best = -1;                              // nothing chosen yet
-    for (int k = 0; k < readyCount; k++)        // scan the ready queue in order
+    for (int k = 0; k < rq_count(); k++)        // scan the ready queue in order
     {
-        int i = readyQueue[k];                  // candidate
+        int i = rq_at(k);                  // candidate
         if (best < 0 || isBetter(i, best, t))   // first one, or better than the current best
             best = i;
     }
@@ -114,7 +85,7 @@ static void dispatch(int i, int t)              // give the CPU to process i at 
     }
     p->state = RUNNING;                         // it is running now
     running = i;                                // the CPU belongs to it
-    quantumStart = t;                           // a new RR quantum starts now
+    rr_start_quantum(t);                        // a new RR quantum starts now (rr.c)
 }
 
 static void stopRunning(int t)                  // take the CPU from the running process (preemption / quantum end)
@@ -124,7 +95,7 @@ static void stopRunning(int t)                  // take the CPU from the running
     process_stop(p->pid);                       // SIGUSR1: the process updates its time and freezes
     p->state = READY;                           // it goes back to the Ready state
     p->readySince = t;                          // its aging counter starts from zero
-    rqPush(running);                            // it joins the END of the ready queue
+    rq_push(running);                            // it joins the END of the ready queue
     running = -1;                               // the CPU is free
 }
 
@@ -167,24 +138,15 @@ static void loadProcess(const ProcessInfo *info)    // a process message arrived
     p->heldUsage = -1;                          // holds nothing
     p->pid = -1;                                // not forked yet
     hpf_load_usages(p, resourceLines, resourceLineCount);   // its resources.txt lines (hpf.c)
-    rqPush(i);                                  // the new process joins the END of the ready queue
+    rq_push(i);                                  // the new process joins the END of the ready queue
 }
 
 /* ============================== preemption rule ============================== */
 
 static int shouldTakeCpuAway(int t)             // should the running process leave the CPU now?
 {
-    if (cfg.algorithm == ALGO_RR)               // ----- Round Robin: quantum expiry -----
-    {
-        if (t - quantumStart < cfg.quantum)
-            return 0;                           // quantum not over yet
-        if (readyCount == 0)                    // nobody is waiting: keep running, no stop/switch/log
-        {
-            quantumStart = t;                   // it simply gets another quantum
-            return 0;
-        }
-        return 1;                               // quantum over and someone waits: preempt
-    }
+    if (cfg.algorithm == ALGO_RR)               // ----- Round Robin: quantum expiry (rr.c) -----
+        return rr_should_preempt(t, rq_count());
     if (cfg.algorithm == ALGO_HPF || cfg.algorithm == ALGO_HPF_AGING)   // ----- HPF: strictly higher priority -----
     {
         int best = pickNext(t);                 // best Ready process
@@ -208,7 +170,7 @@ static void tick(int t)
         {
             int unblocked = hpf_release(p, t);  // release comes first (the resource may go to a waiter)
             if (unblocked >= 0)
-                rqPush(unblocked);              // the waiter is Ready again
+                rq_push(unblocked);              // the waiter is Ready again
         }
         if (p->heldUsage < 0 && p->nextUsage < p->usageCount &&
             p->executed == p->usage[p->nextUsage].capture)
@@ -252,7 +214,7 @@ static void tick(int t)
         int next = pickNext(t);                 // best Ready process
         if (next >= 0)
         {
-            rqRemove(next);                     // it leaves the ready queue
+            rq_remove(next);                     // it leaves the ready queue
             if (cpuFreed && cfg.contextSwitch > 0)   // CPU went directly from one process to another:
             {
                 pending = next;                 // ...a context switch happens first (nobody runs)
@@ -277,9 +239,10 @@ int main(int argc, char *argv[])
     perf_init(cfg.numProcesses);                // prepare the statistics
 
     pcbs = calloc(cfg.numProcesses, sizeof(PCB));       // PCB table (zero-filled)
-    readyQueue = malloc(cfg.numProcesses * sizeof(int));// ready queue (never holds more than n)
+    rq_init(cfg.numProcesses);                          // ready queue (readyqueue.c)
     resourceLines = malloc((cfg.numResources + 1) * sizeof(ResourceInfo));
     hpf_init(cfg.algorithm, pcbs, &arrivedCount, cfg.numResources);   // resource tables (hpf.c)
+    rr_init(cfg.quantum);                               // quantum from the user (rr.c)
     for (int k = 0; k < cfg.numResources; k++)          // the generator sent the resource table first
         if (ipc_recv_resource(&resourceLines[resourceLineCount]))
             resourceLineCount++;
@@ -301,7 +264,7 @@ int main(int argc, char *argv[])
     logger_close();                             // close scheduler.log
     hpf_cleanup();                              // resource tables + every process's usage list
     free(pcbs);                                 // free the other tables
-    free(readyQueue);
+    rq_free();
     free(resourceLines);
     destroyClk(false);                          // detach from the clock; the generator removes IPC and stops everything
     return 0;

@@ -1,0 +1,1 @@
+RR quantum 2: p1 finishes exactly when its quantum ends -> logged as finished, NOT stopped. p3 arrives at the same second.

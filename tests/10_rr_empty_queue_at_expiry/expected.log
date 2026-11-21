@@ -1,0 +1,6 @@
+At time 1 process 1 started arr 1 total 5 remain 5 wait 0
+At time 5 process 1 stopped arr 1 total 5 remain 1 wait 0
+At time 6 process 2 started arr 4 total 1 remain 1 wait 2
+At time 7 process 2 finished arr 4 total 1 remain 0 wait 2 TA 3 WTA 3.00
+At time 8 process 1 resumed arr 1 total 5 remain 1 wait 3
+At time 9 process 1 finished arr 1 total 5 remain 0 wait 3 TA 8 WTA 1.60

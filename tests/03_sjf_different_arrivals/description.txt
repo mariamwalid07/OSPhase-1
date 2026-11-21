@@ -1,0 +1,1 @@
+SJF: the shortest job among those ALREADY arrived is chosen; a job arriving later (p4) waits.

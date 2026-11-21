@@ -1,0 +1,1 @@
+RR with ONE process longer than the quantum: no stop, no switch, no extra log lines.
