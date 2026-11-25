@@ -1,0 +1,6 @@
+#id	arrival	runtime	priority
+1	1	25	3
+2	2	4	6
+3	3	3	5
+4	4	25	3
+5	5	20	3

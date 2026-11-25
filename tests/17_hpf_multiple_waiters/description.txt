@@ -1,0 +1,1 @@
+Four processes block on x held by p5 (prio 9) as they arrive, so p5 inherits 6, then 3, then 1. On release x is handed over by priority (p4=1, p2=3, p3=3 by smaller ID, p1=6).

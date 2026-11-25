@@ -2,5 +2,5 @@
 scheduler.log
 scheduler.perf
 keyfile
-processes.txt
-resources.txt
+/processes.txt
+/resources.txt

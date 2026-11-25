@@ -1,0 +1,1 @@
+Priority inversion: p3 (prio 1) blocks on x held by p1 (prio 8). p1 inherits 1 and runs BEFORE medium p2 (prio 5).

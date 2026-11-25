@@ -1,0 +1,1 @@
+SAME input as test 22 with plain HPF (starvation baseline for the report).
