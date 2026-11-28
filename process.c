@@ -1,7 +1,4 @@
-/* Simulated CPU-bound process. SIGUSR1 pauses, SIGCONT resumes.
- * SIGUSR2 acknowledges startup/resumption to the scheduler so a process
- * may safely be started and stopped in the same simulated second.
- */
+
 #include "headers.h"
 #include "common.h"
 #include "ipc.h"
@@ -67,7 +64,7 @@ int main(int argc, char *argv[])
     sigemptyset(&usr1Set);
     sigaddset(&usr1Set, SIGUSR1);
 
-    // The scheduler may now pause us, including immediately at startup.
+
     if (kill(schedulerPid, SIGUSR2) == -1)
         return 1;
 

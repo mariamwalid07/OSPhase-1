@@ -1,4 +1,4 @@
-#include <stdio.h>      //if you don't use scanf/printf change this include
+#include <stdio.h>      
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/file.h>
@@ -31,7 +31,6 @@ int getClk()
 
 /*
  * All process call this function at the beginning to establish communication between them and the clock module.
- * Again, remember that the clock is only emulation!
 */
 void initClk()
 {
@@ -48,11 +47,9 @@ void initClk()
 
 
 /*
- * All process call this function at the end to release the communication
- * resources between them and the clock module.
- * Again, Remember that the clock is only emulation!
+ * All process call this function at the end to release the communication resources between them and the clock module.
  * Input: terminateAll: a flag to indicate whether that this is the end of simulation.
- *                      It terminates the whole system and releases resources.
+ * It terminates the whole system and releases resources.
 */
 
 void destroyClk(bool terminateAll)

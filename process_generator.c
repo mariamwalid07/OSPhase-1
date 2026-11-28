@@ -35,12 +35,10 @@ static int compareProcesses(const void *a, const void *b)
 /* Read the process information from one line. */
 static int parseProcessLine(char *line, ProcessInfo *p)
 {
-    if (sscanf(line, "%d %d %d %d",
-               &p->id, &p->arrival, &p->runtime, &p->priority) != 4)
+    if (sscanf(line, "%d %d %d %d", &p->id, &p->arrival, &p->runtime, &p->priority) != 4)
         return 0;
 
-    if (p->id <= 0 || p->arrival < 1 ||
-        p->runtime <= 0 || p->priority < 0 || p->priority > 10)
+    if (p->id <= 0 || p->arrival < 1 || p->runtime <= 0 || p->priority < 0 || p->priority > 10)
         return 0;
 
     return 1;
@@ -49,9 +47,7 @@ static int parseProcessLine(char *line, ProcessInfo *p)
 /* Read the resource information from one line. */
 static int parseResourceLine(char *line, ResourceInfo *r)
 {
-    if (sscanf(line, "%d %15s %d %d",
-               &r->processId, r->name,
-               &r->captureTime, &r->releaseTime) != 4)
+    if (sscanf(line, "%d %15s %d %d", &r->processId, r->name, &r->captureTime, &r->releaseTime) != 4)
         return 0;
 
     const ProcessInfo *p = findProcess(r->processId);
@@ -59,9 +55,7 @@ static int parseResourceLine(char *line, ResourceInfo *r)
         return 0;
 
     // Resource times are measured in the process's own executed CPU time.
-    if (r->captureTime < 1 ||
-        r->releaseTime <= r->captureTime ||
-        r->releaseTime > p->runtime)
+    if (r->captureTime < 1 || r->releaseTime <= r->captureTime || r->releaseTime > p->runtime)
         return 0;
 
     return 1;
@@ -75,9 +69,7 @@ static int hasOverlappingResource(const ResourceInfo *r)
     {
         const ResourceInfo *other = &resources[i];
 
-        if (other->processId == r->processId &&
-            r->captureTime < other->releaseTime &&
-            other->captureTime < r->releaseTime)
+        if (other->processId == r->processId && r->captureTime < other->releaseTime && other->captureTime < r->releaseTime)
             return 1;
     }
     return 0;
@@ -246,15 +238,13 @@ static int readResources(const char *path)
 
         if (!parseResourceLine(line, &r))
         {
-            fprintf(stderr, "Invalid resource at line %d: expected an existing process and "
-                    "1 <= capture < release <= runtime.\n", lineNo);
+            fprintf(stderr, "Invalid resource at line %d: expected an existing process and 1 <= capture < release <= runtime.\n", lineNo);
             goto invalid_resource_file;
         }
 
         if (hasOverlappingResource(&r))
         {
-            fprintf(stderr, "Overlapping resource intervals for process %d at line %d.\n",
-                    r.processId, lineNo);
+            fprintf(stderr, "Overlapping resource intervals for process %d at line %d.\n", r.processId, lineNo);
             goto invalid_resource_file;
         }
 
@@ -510,7 +500,7 @@ int main(int argc, char * argv[])
         perror("waitpid scheduler");
         clearResources(0);
     }
-    schedulerPid = -1;                           // scheduler has already been reaped
+    schedulerPid = -1;                           
 
     // 7. Normal shutdown: the scheduler has reaped its own children.
     // Stop only our clock rather than sending a signal to the entire process group.

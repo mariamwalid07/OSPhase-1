@@ -9,9 +9,6 @@
  *   Avg WTA     = average of the WTA values, printed with 2 decimals
  *   Avg Waiting = average of the waiting times, FLOORED
  *   Std WTA     = standard deviation of the WTA values (divide by n), 2 decimals
- *
- * NOTE: like logger.c, this file must NOT include headers.h (linker error otherwise).
- * It uses sqrt(), so the program must be compiled with -lm (the Makefile already does).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,8 +56,8 @@ int perf_write(const char *path)
 
     if (count > 0)
     {
-        cpuUtilization = 100 * totalRuntime / lastFinishTime; /* integer division = floor */
-        avgWaiting = totalWaiting / count;                    /* integer division = floor */
+        cpuUtilization = 100 * totalRuntime / lastFinishTime; 
+        avgWaiting = totalWaiting / count;                    
 
         double sum = 0;
         for (int i = 0; i < count; i++)

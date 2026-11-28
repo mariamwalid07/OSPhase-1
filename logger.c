@@ -1,8 +1,5 @@
 /*
  * logger.c - writes scheduler.log.
- *
- * NOTE: this file must NOT include headers.h. headers.h defines a global variable,
- * and defining it in two .c files (scheduler.c and logger.c) is a linker error.
  */
 #include <stdio.h>
 #include "logger.h"
@@ -37,8 +34,8 @@ void log_finished(int time, int id, int arrival, int total, int wait)
 {
     if (logFile == NULL)
         return;
-    int turnaround = time - arrival;              /* TA  = finish time - arrival time */
-    double wta = (double)turnaround / total;      /* WTA = TA / runtime */
+    int turnaround = time - arrival;              
+    double wta = (double)turnaround / total;      
     fprintf(logFile, "At time %d process %d finished arr %d total %d remain 0 wait %d TA %d WTA %.2f\n",
             time, id, arrival, total, wait, turnaround, wta);
     fflush(logFile);
