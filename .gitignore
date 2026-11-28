@@ -4,3 +4,7 @@ scheduler.perf
 keyfile
 /processes.txt
 /resources.txt
+
+__pycache__/
+*.pyc
+*:Zone.Identifier
