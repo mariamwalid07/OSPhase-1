@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Final Linux regression suite: fixed traces 01–25, 34–35; extra groups 26–33."""
+"""Final Linux regression suite: fixed traces 01–25, 34–37; extra groups 26–33."""
 from pathlib import Path
 import shutil
 import tempfile
@@ -11,8 +11,8 @@ import sys
 def main():
     repo = Path(__file__).resolve().parent.parent
     tests = repo / 'tests'
-    selected = [int(sys.argv[1])] if len(sys.argv) > 1 else list(range(1, 36))
-    require(all(1 <= n <= 35 for n in selected), "Test number must be 01–35")
+    selected = [int(sys.argv[1])] if len(sys.argv) > 1 else list(range(1, 38))
+    require(all(1 <= n <= 37 for n in selected), "Test number must be 01–37")
     fixed = [n for n in selected if n <= 25 or n >= 34]
     fixtures = {}
     for n in fixed:
