@@ -1,3 +1,2 @@
-#pid	resourceid	capturetime	releasetime
-1	x	2	30
-2	x	1	2
+1 x 2 30
+2 x 1 2

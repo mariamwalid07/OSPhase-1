@@ -1,1 +1,1 @@
-SAME input as test 19 with plain HPF: p2 waits until p1 finishes. Compare with test 19 for the report.
+hpf starvation alg3 baseline; select before switching; check preemption at switch completion.

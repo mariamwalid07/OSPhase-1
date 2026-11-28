@@ -1,1 +1,1 @@
-SJF: equal runtimes and equal arrival -> smaller ID first (p2, p3, p4).
+sjf ties same arrival; select before switching; check preemption at switch completion.

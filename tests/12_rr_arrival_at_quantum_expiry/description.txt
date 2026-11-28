@@ -1,1 +1,1 @@
-RR quantum 2: p2 arrives at t=3, the SAME second p1's quantum ends -> p2 is queued FIRST, then p1 (assumption 2 of the project document).
+rr arrival at quantum expiry; select before switching; check preemption at switch completion.

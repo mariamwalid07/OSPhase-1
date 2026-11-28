@@ -1,1 +1,1 @@
-p2 releases x and asks for y in the SAME second (release first); y is held by p1 so p2 blocks, p1 inherits priority 3.
+hpf release then capture; select before switching; check preemption at switch completion.

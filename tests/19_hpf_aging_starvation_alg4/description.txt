@@ -1,1 +1,1 @@
-Algorithm 4: p2 (prio 5) waits 35 s -> bonus 4 -> priority 1 < 2 and preempts p1 at t=37 although nothing arrived.
+hpf aging starvation alg4; select before switching; check preemption at switch completion.

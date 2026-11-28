@@ -1,1 +1,1 @@
-RR quantum 2, context switch 3: p3 arrives (t=4) DURING the switch after p1 was stopped (t=3); p1 is already in the queue, so p1 stays AHEAD of p3.
+rr arrival during context switch; select before switching; check preemption at switch completion.

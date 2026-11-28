@@ -1,1 +1,1 @@
-RR with quantum 1 and context switch 1: processes alternate every second.
+rr quantum1; select before switching; check preemption at switch completion.

@@ -19,6 +19,7 @@
 #include "sjf.h"       // SJF comparison (Member 2)
 #include "rr.h"        // RR quantum logic (Member 2)
 #include "logger.h"    // scheduler.log writer
+#include <time.h>
 #include "perf.h"      // scheduler.perf calculator
 
 /* ============================== global scheduler state ============================== */
@@ -29,11 +30,55 @@ static int arrivedCount = 0;            // how many processes have arrived so fa
 static int finishedCount = 0;           // how many processes have finished so far
 
 static int running = -1;                // PCB index of running process (-1 = CPU idle or switching)
+static int pending = -1;                // process selected before the switch
+static sigset_t dispatchAckSet;          // SIGUSR2 acknowledgment from process.out
 static int dispatchAt = -1;             // context switch end time (-1 = no switch in progress)
 static ProcessInfo *arrivalBatch;        // temporary buffer for the current second's arrivals
 
 static ResourceInfo *resourceLines;     // raw resources.txt lines received from the generator
 static int resourceLineCount = 0;       // how many lines
+
+/* ============================== interrupted simulation cleanup ============================== */
+
+/* Only used on abnormal shutdown, never for normal scheduling or completion.
+   A stopped child cannot handle SIGINT until resumed; SIGKILL also reaches it.
+   Check ownership with waitpid first to avoid signaling a previously reaped PID. */
+static void reapRemainingChildren(void)
+{
+    if (pcbs != NULL)
+    {
+        for (int i = 0; i < arrivedCount; i++)
+        {
+            pid_t pid = pcbs[i].pid;
+            if (pid <= 0)
+                continue;
+
+            pid_t result;
+            do
+            {
+                result = waitpid(pid, NULL, WNOHANG);
+            }
+            while (result == -1 && errno == EINTR);
+
+            if (result == 0)
+                kill(pid, SIGKILL);
+        }
+    }
+
+    // Reap every remaining child, including those just killed.
+    for (;;)
+    {
+        pid_t result = waitpid(-1, NULL, 0);
+        if (result == -1 && errno != EINTR)
+            break;
+    }
+}
+
+static void shutdownScheduler(int signum)
+{
+    reapRemainingChildren();
+    _exit(signum == SIGINT ? 130 : EXIT_FAILURE);
+}
 
 /* ============================== choosing the next process ============================== */
 
@@ -69,18 +114,51 @@ static void logProcess(int t, PCB *p, const char *state)    // write one started
 
 /* ============================== moving a process on/off the CPU ============================== */
 
+/* A real child must be ready to handle SIGUSR1 before it can be preempted
+   at the very same simulated second as dispatch. SIGUSR2 is blocked in the
+   scheduler, so acknowledgments cannot be lost before sigtimedwait(). */
+static void waitForDispatchAck(pid_t pid)
+{
+    struct timespec timeout = {5, 0};
+    siginfo_t info;
+    for (;;)
+    {
+        int sig = sigtimedwait(&dispatchAckSet, &info, &timeout);
+        if (sig == SIGUSR2 && info.si_pid == pid)
+            return;
+        if (sig < 0 && errno != EINTR)
+        {
+            perror("dispatch acknowledgment");
+            shutdownScheduler(0);
+        }
+    }
+}
+
 static void dispatch(int i, int t)              // give the CPU to process i at second t
 {
     PCB *p = &pcbs[i];                          // its PCB
     if (!p->started)                            // first time on the CPU
     {
-        p->pid = spawn_process(p->info.id, p->info.runtime, t);  // fork + exec process.out
+        // Block cancellation until the new child's PID is recorded in its PCB.
+        sigset_t interruptSet, oldSet;
+        sigemptyset(&interruptSet);
+        sigaddset(&interruptSet, SIGINT);
+        sigprocmask(SIG_BLOCK, &interruptSet, &oldSet);
+        p->pid = spawn_process(p->info.id, p->info.runtime, t);
+        sigprocmask(SIG_SETMASK, &oldSet, NULL);
+        if (p->pid < 0)
+        {
+            perror("spawn_process");
+            shutdownScheduler(0);
+        }
+        waitForDispatchAck(p->pid);              // handlers are installed
         p->started = 1;                         // remember it has been started
         logProcess(t, p, "started");            // log "started"
     }
     else                                        // it already ran before
     {
         process_resume(p->pid);                 // SIGCONT: let the frozen process continue
+        waitForDispatchAck(p->pid);              // resumed process has reset its clock
         logProcess(t, p, "resumed");            // log "resumed"
     }
     p->state = RUNNING;                         // it is running now
@@ -245,9 +323,14 @@ static void tick(int t)
         if (t < dispatchAt)
             return;                            // still switching; arrivals have been handled
 
-        dispatchAt = -1;                       // switch ends; select from the current ready queue
+        int next = pending;
+        pending = -1;
+        dispatchAt = -1;
+        dispatch(next, t);                      // honor the selection made at switch start
     }
-    else if (running >= 0 && shouldTakeCpuAway(t))
+    // At switch completion arrivals have already been admitted. HPF can
+    // immediately preempt the dispatched process, logging a zero-length run.
+    if (running >= 0 && shouldTakeCpuAway(t))
     {
         stopRunning(t);
         cpuFreed = 1;
@@ -255,16 +338,15 @@ static void tick(int t)
 
     if (running < 0 && rq_count() > 0)
     {
+        int next = pickNext(t);
+        rq_remove(next);
         if (cpuFreed && cfg.contextSwitch > 0)
         {
-            dispatchAt = t + cfg.contextSwitch; // leave all candidates in the ready queue
+            pending = next;                     // reserve the chosen process
+            dispatchAt = t + cfg.contextSwitch;
         }
         else
-        {
-            int next = pickNext(t);
-            rq_remove(next);
-            dispatch(next, t);
-        }
+            dispatch(next, t);                  // idle CPU or zero switch overhead
     }
 }
 
@@ -272,6 +354,28 @@ static void tick(int t)
 
 int main(int argc, char *argv[])
 {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = shutdownScheduler;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGINT, &sa, NULL) == -1)
+    {
+        perror("scheduler sigaction");
+        return 1;
+    }
+
+    sigemptyset(&dispatchAckSet);
+    sigaddset(&dispatchAckSet, SIGUSR2);
+    if (sigprocmask(SIG_BLOCK, &dispatchAckSet, NULL) == -1)
+    {
+        perror("block dispatch acknowledgment");
+        return 1;
+    }
+
+    // Also clean up children if a fatal error calls exit() (e.g. process_stop).
+    if (atexit(reapRemainingChildren) != 0)
+        return 1;
+
     initClk();                                  // connect to the clock (starter code)
     cfg = config_from_argv(argc, argv);         // algorithm, quantum, context switch, counts
     if (ipc_attach() == -1)                     // connect to the message queue + semaphore
@@ -285,7 +389,10 @@ int main(int argc, char *argv[])
     if (pcbs == NULL || arrivalBatch == NULL)
     {
         perror("scheduler allocation");
-        free(pcbs);
+        // No processes have been started yet.
+        PCB *table = pcbs;
+        pcbs = NULL;
+        free(table);
         free(arrivalBatch);
         logger_close();
         destroyClk(false);
@@ -312,11 +419,18 @@ int main(int argc, char *argv[])
             tick(++lastTick);
     }
 
+    // No children remain. Prevent the shutdown handler from reading freed PCBs.
+    sigset_t interruptSet;
+    sigemptyset(&interruptSet);
+    sigaddset(&interruptSet, SIGINT);
+    sigprocmask(SIG_BLOCK, &interruptSet, NULL);
+
     perf_write("scheduler.perf");               // CPU utilisation, Avg WTA, Avg waiting, Std WTA
     logger_close();                             // close scheduler.log
     hpf_cleanup();                              // resource tables + every process's usage list
     free(arrivalBatch);                         // free the arrival buffer
     free(pcbs);                                 // free the other tables
+    pcbs = NULL;
     rq_free();
     free(resourceLines);
     destroyClk(false);                          // detach from the clock; the generator removes IPC and stops everything

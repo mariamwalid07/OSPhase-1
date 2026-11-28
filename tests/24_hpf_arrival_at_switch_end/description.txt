@@ -1,0 +1,1 @@
+hpf arrival at switch end; select before switching; check preemption at switch completion.

@@ -1,1 +1,1 @@
-RR with a large quantum (5): behaves like FIFO, nobody is stopped.
+rr quantum5; select before switching; check preemption at switch completion.

@@ -319,11 +319,23 @@ static int promptInt(const char *prompt, int min, int max, int hasDefault, int d
     }
 }
 
+/* The generator blocks SIGINT during IPC setup and fork/PID registration.
+   Children must not execute the generator's inherited cleanup handler. */
+static void resetChildInterrupt(void)
+{
+    signal(SIGINT, SIG_DFL);
+    sigset_t interruptSet;
+    sigemptyset(&interruptSet);
+    sigaddset(&interruptSet, SIGINT);
+    sigprocmask(SIG_UNBLOCK, &interruptSet, NULL);
+}
+
 static pid_t startClock(void)
 {
     pid_t pid = fork();
     if (pid == 0)
     {
+        resetChildInterrupt();
         execl("./clk.out", "clk.out", (char *)NULL);
         perror("execl clk.out");
         _exit(1);
@@ -337,6 +349,7 @@ static pid_t startScheduler(int algorithm, int quantum, int contextSwitch, int n
     pid_t pid = fork();
     if (pid == 0)
     {
+        resetChildInterrupt();
         char args[5][16];
         snprintf(args[0], sizeof args[0], "%d", algorithm);
         snprintf(args[1], sizeof args[1], "%d", quantum);
@@ -353,7 +366,15 @@ static pid_t startScheduler(int algorithm, int quantum, int contextSwitch, int n
 
 int main(int argc, char * argv[])
 {
-    signal(SIGINT, clearResources);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = clearResources;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGINT, &sa, NULL) == -1)
+    {
+        perror("generator sigaction");
+        return 1;
+    }
 
     const char *processesFile = (argc > 1) ? argv[1] : "processes.txt";
     const char *resourcesFile = (argc > 2) ? argv[2] : "resources.txt";
@@ -400,8 +421,14 @@ int main(int argc, char * argv[])
 
     // 3. Initiate and create the scheduler and clock processes
     //    (the IPC objects are created first, so both children can connect to them).
+    // Protect IPC creation and both fork/PID assignments against Ctrl+C.
+    sigset_t interruptSet, oldSet;
+    sigemptyset(&interruptSet);
+    sigaddset(&interruptSet, SIGINT);
+    sigprocmask(SIG_BLOCK, &interruptSet, &oldSet);
+
     if (ipc_create() == -1)
-        return 1;
+        clearResources(0);
 
     clockPid = startClock();
 
@@ -420,6 +447,8 @@ int main(int argc, char * argv[])
         perror("fork scheduler");
         clearResources(0);
     }
+
+    sigprocmask(SIG_SETMASK, &oldSet, NULL);
 
     // 4. Use this function after creating the clock process to initialize clock
     initClk();
@@ -469,9 +498,10 @@ int main(int argc, char * argv[])
     // The scheduler knows the total process count, so it needs no further batches.
     // Wait for it to finish naturally.
     pid_t result;
+    int schedulerStatus;
     do
     {
-        result = waitpid(schedulerPid, NULL, 0);
+        result = waitpid(schedulerPid, &schedulerStatus, 0);
     }
     while (result == -1 && errno == EINTR);
 
@@ -482,30 +512,63 @@ int main(int argc, char * argv[])
     }
     schedulerPid = -1;                           // scheduler has already been reaped
 
-    // 7. Clear IPC resources and the clock resources (destroyClk(true) stops the whole simulation).
+    // 7. Normal shutdown: the scheduler has reaped its own children.
+    // Stop only our clock rather than sending a signal to the entire process group.
+    sigprocmask(SIG_BLOCK, &interruptSet, NULL);
+    destroyClk(false);
     ipc_destroy();
     free(processes);
     free(resources);
-    processes = NULL; /* so clearResources() (triggered by destroyClk) never frees twice */
+    processes = NULL;
     resources = NULL;
-    destroyClk(true);
-
-    return 0;
-}
-
-/* Clears all resources in case of interruption (Ctrl+C) and when destroyClk(true) ends the simulation.
-   No free() here: it is not safe inside a signal handler, and exit() releases the memory anyway. */
-void clearResources(int signum)
-{
-    (void)signum;
-
-    if (schedulerPid > 0)
-        kill(schedulerPid, SIGINT);
 
     if (clockPid > 0)
+    {
         kill(clockPid, SIGINT);
+        while (waitpid(clockPid, NULL, 0) == -1 && errno == EINTR)
+        {
+        }
+        clockPid = -1;
+    }
 
+    return WIFEXITED(schedulerStatus) && WEXITSTATUS(schedulerStatus) == 0
+           ? EXIT_SUCCESS : EXIT_FAILURE;
+}
+
+/* Signal only a child still owned by this generator, then reap it. */
+static void stopAndReap(pid_t pid)
+{
+    if (pid <= 0)
+        return;
+
+    pid_t result;
+    do
+    {
+        result = waitpid(pid, NULL, WNOHANG);
+    }
+    while (result == -1 && errno == EINTR);
+
+    if (result == 0)
+    {
+        kill(pid, SIGINT);
+        while (waitpid(pid, NULL, 0) == -1 && errno == EINTR)
+        {
+        }
+    }
+}
+
+/* Interrupted simulation: scheduler kills/reaps remaining simulated processes;
+   generator waits for scheduler and clock, then removes the queue and semaphore.
+   Avoid stdio/free in the signal handler. _exit releases process-local memory. */
+void clearResources(int signum)
+{
+    sigset_t interruptSet;
+    sigemptyset(&interruptSet);
+    sigaddset(&interruptSet, SIGINT);
+    sigprocmask(SIG_BLOCK, &interruptSet, NULL);
+
+    stopAndReap(schedulerPid);
+    stopAndReap(clockPid);
     ipc_destroy();
-
-    exit(0);
+    _exit(signum == SIGINT ? 130 : EXIT_FAILURE);
 }

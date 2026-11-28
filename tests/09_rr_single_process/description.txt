@@ -1,1 +1,1 @@
-RR with ONE process longer than the quantum: no stop, no switch, no extra log lines.
+rr single process; select before switching; check preemption at switch completion.

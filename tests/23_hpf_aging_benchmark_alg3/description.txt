@@ -1,1 +1,1 @@
-SAME input as test 22 with plain HPF (starvation baseline for the report).
+hpf aging benchmark alg3; select before switching; check preemption at switch completion.

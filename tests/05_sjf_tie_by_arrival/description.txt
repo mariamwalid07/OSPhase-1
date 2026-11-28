@@ -1,1 +1,1 @@
-SJF: equal runtimes, different arrival -> EARLIER arrival first even with a bigger ID (p3 arrives at 2, p2 at 3).
+sjf tie by arrival; select before switching; check preemption at switch completion.

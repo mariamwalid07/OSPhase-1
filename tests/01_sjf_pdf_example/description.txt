@@ -1,1 +1,1 @@
-SJF example from the project document.
+sjf pdf example; select before switching; check preemption at switch completion.

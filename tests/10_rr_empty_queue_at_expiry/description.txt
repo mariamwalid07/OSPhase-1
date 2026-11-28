@@ -1,1 +1,1 @@
-RR quantum 2: at time 3 the quantum ends with an EMPTY queue -> p1 silently gets another quantum (no stop/switch/log). p2 arrives at 4, so p1 is stopped at 5.
+rr empty queue at expiry; select before switching; check preemption at switch completion.

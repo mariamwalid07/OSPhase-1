@@ -1,1 +1,1 @@
-HPF example from the project document: priority inversion, inheritance, hand-over of x.
+hpf pdf example; select before switching; check preemption at switch completion.

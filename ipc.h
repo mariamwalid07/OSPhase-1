@@ -5,11 +5,10 @@
  *   1. ONE message queue (key = ftok("keyfile", MSG_PROJ_ID)), with a different "mtype" per kind of message:
  *        generator -> scheduler : MSG_PROCESS  (process arrived), MSG_RESOURCE (resources.txt line)
  *        process   -> scheduler : MSG_FINISH   (process finished)
- *   2. ONE counting SEMAPHORE (key = ftok("keyfile", SEM_PROJ_ID)) for generator -> scheduler synchronisation:
- *        every time the generator has sent ALL the processes that arrive up to clock second s,
- *        it does up() once for that second.  The scheduler does down() until it has consumed
- *        t credits, i.e. until second t has been fully handled by the generator
- *        (see ipc_announce_time / ipc_wait_for_arrivals).
+ *   2. ONE semaphore (key = ftok("keyfile", SEM_PROJ_ID)) acknowledges each arrival batch:
+ *        generator sends arrivals for second t, then a ProcessInfo marker (id = 0).
+ *        scheduler drains the batch, admits arrivals in event order, then does up().
+ *        generator does down() before sending the next batch.
  *   3. Signals scheduler -> process:  SIGUSR1 = pause, SIGCONT = resume (see process.c).
  *
  * All functions are static inline, so just  #include "ipc.h"  (no extra .c file needed).
@@ -43,8 +42,6 @@ union Semun
 
 static int ipcMsgId = -1;
 static int ipcSemId = -1;
-static int ipcAnnounced = 0; /* generator side: seconds already announced with up()   */
-static int ipcConsumed = 0;  /* scheduler side: seconds already consumed with down()  */
 
 /* ===================== keys ===================== */
 
@@ -90,13 +87,12 @@ static inline int ipc_create(void)
     }
 
     union Semun semun;
-    semun.val = 0; /* no second has been announced yet */
+    semun.val = 0; /* no batch has been acknowledged yet */
     if (semctl(ipcSemId, 0, SETVAL, semun) == -1)
     {
         perror("ipc_create: semctl");
         return -1;
     }
-    ipcAnnounced = 0;
     return 0;
 }
 
@@ -115,7 +111,6 @@ static inline int ipc_attach(void)
         perror("ipc_attach (is the process generator running?)");
         return -1;
     }
-    ipcConsumed = 0;
     return 0;
 }
 
@@ -189,11 +184,10 @@ static inline int ipc_recv_raw(long type, void *msg, size_t size, int block)
     return 1;
 }
 
-/* NON-blocking: is there an arrived process waiting? Call in a loop to drain them all. */
+/* BLOCKING: receive one arrival or the end-of-batch marker (id = 0). */
 static inline int ipc_recv_process(ProcessInfo *out)
 {
     ProcessMsg m;
-    //if (!ipc_recv_raw(MSG_PROCESS, &m, sizeof m, 0))
     if (!ipc_recv_raw(MSG_PROCESS, &m, sizeof m, 1))
         return 0;
     *out = m.info;
@@ -243,37 +237,6 @@ static inline int ipc_sem_op(int op)
     return 0;
 }
 
-/*
- * GENERATOR: "everything that arrives at or before second `now` has been sent".
- * Call it AFTER sending the arrivals of `now`. It does one up() for every second that
- * was not announced yet (so skipped seconds are also covered).
- */
-static inline void ipc_announce_time(int now)
-{
-    while (ipcAnnounced < now)
-    {
-        if (ipc_sem_op(+1) == -1)
-            return;
-        ipcAnnounced++;
-    }
-}
-
-/*
- * SCHEDULER: call this at the start of every clock second t BEFORE draining
- * ipc_recv_process(). It does down() until the generator has finished second t,
- * so no arrival of this second can be missed. (Safe to skip some seconds or call
- * it twice for the same second.)
- */
-static inline void ipc_wait_for_arrivals(int t)
-{
-    while (ipcConsumed < t)
-    {
-        if (ipc_sem_op(-1) == -1)
-            return;
-        ipcConsumed++;
-    }
-}
-
 /* ===================== controlling the processes (scheduler side) ===================== */
 
 /* Fork + exec a process. startTime = the current clock (getClk()) at dispatch. */
@@ -282,6 +245,14 @@ static inline pid_t spawn_process(int id, int runtime, int startTime)
     pid_t pid = fork();
     if (pid == 0)
     {
+        // The scheduler blocks SIGINT around fork to register our PID safely.
+        // Reset its inherited handler BEFORE unblocking in this child.
+        signal(SIGINT, SIG_DFL);
+        sigset_t interruptSet;
+        sigemptyset(&interruptSet);
+        sigaddset(&interruptSet, SIGINT);
+        sigprocmask(SIG_UNBLOCK, &interruptSet, NULL);
+
         char idStr[16], runStr[16], startStr[16];
         snprintf(idStr, sizeof idStr, "%d", id);
         snprintf(runStr, sizeof runStr, "%d", runtime);

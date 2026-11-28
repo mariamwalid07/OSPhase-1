@@ -1,1 +1,1 @@
-Bonus example from the project document: p2 ages to priority 4 at t=22 and preempts p1 with no new arrival.
+hpf aging pdf example; select before switching; check preemption at switch completion.

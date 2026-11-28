@@ -1,1 +1,1 @@
-HPF without resources: equal priority (p2) never preempts; p3/p4 arrive together with equal priority -> smaller ID first.
+hpf preempt and ties; select before switching; check preemption at switch completion.
