@@ -193,7 +193,8 @@ static inline int ipc_recv_raw(long type, void *msg, size_t size, int block)
 static inline int ipc_recv_process(ProcessInfo *out)
 {
     ProcessMsg m;
-    if (!ipc_recv_raw(MSG_PROCESS, &m, sizeof m, 0))
+    //if (!ipc_recv_raw(MSG_PROCESS, &m, sizeof m, 0))
+    if (!ipc_recv_raw(MSG_PROCESS, &m, sizeof m, 1))
         return 0;
     *out = m.info;
     return 1;
@@ -293,8 +294,41 @@ static inline pid_t spawn_process(int id, int runtime, int startTime)
 }
 
 /* Pause a running process (it first updates its remaining time, then freezes). */
-static inline void process_stop(pid_t pid) { kill(pid, SIGUSR1); }
+static inline void process_stop(pid_t pid)
+{
+    int status;
+    pid_t result;
 
+    if (pid <= 0)
+    {
+        fprintf(stderr, "Invalid process PID\n");
+        exit(EXIT_FAILURE);
+    }
+
+    if (kill(pid, SIGUSR1) == -1)
+    {
+        perror("process_stop: kill");
+        exit(EXIT_FAILURE);
+    }
+
+    do
+    {
+        result = waitpid(pid, &status, WUNTRACED);
+    }
+    while (result == -1 && errno == EINTR);
+
+    if (result == -1)
+    {
+        perror("process_stop: waitpid");
+        exit(EXIT_FAILURE);
+    }
+
+    if (!WIFSTOPPED(status))
+    {
+        fprintf(stderr, "Process exited unexpectedly\n");
+        exit(EXIT_FAILURE);
+    }
+}
 /* Let a paused process continue. */
 static inline void process_resume(pid_t pid) { kill(pid, SIGCONT); }
 

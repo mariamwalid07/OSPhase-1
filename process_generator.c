@@ -14,7 +14,7 @@ static ResourceInfo *resources = NULL;
 static int resourceCount = 0;
 
 void clearResources(int);
-static int processExists(int id);
+static const ProcessInfo *findProcess(int id);
 
 /* Blank lines and lines starting with '#' are ignored. */
 static int isSkippableLine(const char *line)
@@ -39,7 +39,7 @@ static int parseProcessLine(char *line, ProcessInfo *p)
                &p->id, &p->arrival, &p->runtime, &p->priority) != 4)
         return 0;
 
-    if (p->id <= 0 || p->arrival < 0 ||
+    if (p->id <= 0 || p->arrival < 1 ||
         p->runtime <= 0 || p->priority < 0 || p->priority > 10)
         return 0;
 
@@ -54,12 +54,33 @@ static int parseResourceLine(char *line, ResourceInfo *r)
                &r->captureTime, &r->releaseTime) != 4)
         return 0;
 
+    const ProcessInfo *p = findProcess(r->processId);
+    if (p == NULL)
+        return 0;
+
+    // Resource times are measured in the process's own executed CPU time.
     if (r->captureTime < 1 ||
         r->releaseTime <= r->captureTime ||
-        !processExists(r->processId))
+        r->releaseTime > p->runtime)
         return 0;
 
     return 1;
+}
+
+/* Check against every previously accepted interval for the same process.
+   Adjacent intervals are allowed: release at t, then capture at t. */
+static int hasOverlappingResource(const ResourceInfo *r)
+{
+    for (int i = 0; i < resourceCount; i++)
+    {
+        const ResourceInfo *other = &resources[i];
+
+        if (other->processId == r->processId &&
+            r->captureTime < other->releaseTime &&
+            other->captureTime < r->releaseTime)
+            return 1;
+    }
+    return 0;
 }
 
 /* Count valid processes before allocating memory. */
@@ -141,7 +162,7 @@ static int readProcesses(const char *path)
         }
 
         /* Ignore duplicate process IDs. */
-        if (processExists(p.id))
+        if (findProcess(p.id) != NULL)
         {
             fprintf(stderr, "Duplicate process ID at line %d, skipped.\n", lineNo);
             continue;
@@ -157,7 +178,8 @@ static int readProcesses(const char *path)
     return processCount;
 }
 
-/* Count valid resource lines before allocating memory. */
+/* Count all non-comment resource lines before allocating memory.
+   Validate them in readResources(), including files with only invalid lines. */
 static int countResources(const char *path)
 {
     FILE *file = fopen(path, "r");
@@ -166,15 +188,11 @@ static int countResources(const char *path)
         return -1;
 
     char line[LINE_SIZE];
-    ResourceInfo r;
     int count = 0;
 
     while (fgets(line, sizeof(line), file))
     {
-        if (isSkippableLine(line))
-            continue;
-
-        if (parseResourceLine(line, &r))
+        if (!isSkippableLine(line))
             count++;
     }
 
@@ -228,8 +246,16 @@ static int readResources(const char *path)
 
         if (!parseResourceLine(line, &r))
         {
-            fprintf(stderr, "Invalid resource at line %d, skipped.\n", lineNo);
-            continue;
+            fprintf(stderr, "Invalid resource at line %d: expected an existing process and "
+                    "1 <= capture < release <= runtime.\n", lineNo);
+            goto invalid_resource_file;
+        }
+
+        if (hasOverlappingResource(&r))
+        {
+            fprintf(stderr, "Overlapping resource intervals for process %d at line %d.\n",
+                    r.processId, lineNo);
+            goto invalid_resource_file;
         }
 
         resources[resourceCount++] = r;
@@ -238,14 +264,23 @@ static int readResources(const char *path)
     fclose(file);
 
     return resourceCount;
+
+invalid_resource_file:
+    // Reject the invalid resource file instead of silently changing the workload.
+    fclose(file);
+    free(resources);
+    resources = NULL;
+    resourceCount = 0;
+    return -1;
 }
-/* Check whether a process ID exists in processes.txt. */
-static int processExists(int id)
+
+/* Find a process by ID so resource validation can also inspect its runtime. */
+static const ProcessInfo *findProcess(int id)
 {
     for (int i = 0; i < processCount; i++)
         if (processes[i].id == id)
-            return 1;
-    return 0;
+            return &processes[i];
+    return NULL;
 }
 
 /* Keeps asking until the user types an integer in [min, max]. Empty line = default (if any). */
@@ -356,7 +391,11 @@ int main(int argc, char * argv[])
     if (algorithm == ALGO_HPF || algorithm == ALGO_HPF_AGING)
     {
         if (readResources(resourcesFile) < 0)
+        {
+            free(processes);
+            processes = NULL;
             return 1;
+        }
     }
 
     // 3. Initiate and create the scheduler and clock processes
@@ -393,38 +432,55 @@ int main(int argc, char * argv[])
             clearResources(0);
     }
 
-    // 6. Send the information to the scheduler at the appropriate time (generation main loop).
+    // 6. Send the information to the scheduler at the appropriate time.
+    // Each batch ends with a marker (ID 0, reserved for IPC control).
+    // Wait for the scheduler's acknowledgment before sending the next batch.
     int sent = 0;
+    int t = 1;
 
     while (sent < processCount)
     {
-        int now = getClk();
+        // Send each simulation second separately, even if the clock advances early.
+        while (getClk() < t)
+            usleep(1000);
 
-        while (sent < processCount && processes[sent].arrival <= now)
+        while (sent < processCount && processes[sent].arrival == t)
         {
             if (ipc_send_process(&processes[sent]) == -1)
                 clearResources(0);
 
             printf("[generator] time %d: process %d sent\n",
-                   now, processes[sent].id);
-
+                   t, processes[sent].id);
             sent++;
         }
 
-        /* Semaphore up(): tell the scheduler that second `now` is completely handled. */
-        ipc_announce_time(now);
+        // Send a marker even for an empty batch, including seconds before the first arrival.
+        ProcessInfo endMarker = {0, t, 0, 0};
+        if (ipc_send_process(&endMarker) == -1)
+            clearResources(0);
 
-        if (sent < processCount)
-            usleep(1000);
+        // Semaphore down(): wait until the scheduler has handled this batch.
+        if (ipc_sem_op(-1) == -1)
+            clearResources(0);
+
+        t++;
     }
 
-    /* Wait until the scheduler has finished all processes. Keep announcing every new
-       second meanwhile, so the scheduler never blocks on the semaphore. */
-    while (waitpid(schedulerPid, NULL, WNOHANG) == 0)
+    // The scheduler knows the total process count, so it needs no further batches.
+    // Wait for it to finish naturally.
+    pid_t result;
+    do
     {
-        ipc_announce_time(getClk());
-        usleep(1000);
+        result = waitpid(schedulerPid, NULL, 0);
     }
+    while (result == -1 && errno == EINTR);
+
+    if (result == -1)
+    {
+        perror("waitpid scheduler");
+        clearResources(0);
+    }
+    schedulerPid = -1;                           // scheduler has already been reaped
 
     // 7. Clear IPC resources and the clock resources (destroyClk(true) stops the whole simulation).
     ipc_destroy();

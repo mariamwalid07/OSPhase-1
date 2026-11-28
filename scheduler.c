@@ -28,9 +28,9 @@ static PCB *pcbs;                       // PCB table, filled in arrival order
 static int arrivedCount = 0;            // how many processes have arrived so far
 static int finishedCount = 0;           // how many processes have finished so far
 
-static int running = -1;                // index of the running process (-1 = CPU idle or switching)
-static int pending = -1;                // process chosen during a context switch (-1 = no switch going on)
-static int dispatchAt = 0;              // second at which the pending process gets the CPU
+static int running = -1;                // PCB index of running process (-1 = CPU idle or switching)
+static int dispatchAt = -1;             // context switch end time (-1 = no switch in progress)
+static ProcessInfo *arrivalBatch;        // temporary buffer for the current second's arrivals
 
 static ResourceInfo *resourceLines;     // raw resources.txt lines received from the generator
 static int resourceLineCount = 0;       // how many lines
@@ -161,6 +161,43 @@ static void tick(int t)
 {
     int cpuFreed = 0;                           // did a process LEAVE the CPU during this second?
 
+    /* Receive the batch BEFORE running-process events, but do not admit it yet.
+       Draining messages while the generator sends them avoids a full-queue deadlock,
+       including when the running process needs space to send its finish message. */
+    int batchCount = 0;
+    int receiving = arrivedCount < cfg.numProcesses;
+
+    if (receiving)
+    {
+        ProcessInfo info;
+        while (1)
+        {
+            if (!ipc_recv_process(&info))
+            {
+                fprintf(stderr, "Arrival reception failed\n");
+                exit(EXIT_FAILURE);
+            }
+
+            if (info.id == 0)                  // end-of-arrivals marker for this second
+            {
+                if (info.arrival != t)
+                {
+                    fprintf(stderr, "Unexpected arrival marker at time %d\n", t);
+                    exit(EXIT_FAILURE);
+                }
+                break;
+            }
+
+            if (batchCount >= cfg.numProcesses - arrivedCount || info.arrival != t)
+            {
+                fprintf(stderr, "Invalid arrival batch at time %d\n", t);
+                exit(EXIT_FAILURE);
+            }
+
+            arrivalBatch[batchCount++] = info;
+        }
+    }
+
     /* ---- 1. events of the running process (release, capture, finish) ---- */
     if (running >= 0)
     {
@@ -189,39 +226,44 @@ static void tick(int t)
     }
 
     /* ---- 2. arrivals ---- */
-    ipc_wait_for_arrivals(t);                   // semaphore: wait until the generator finished second t
-    ProcessInfo info;                           // buffer for one arriving process
-    while (ipc_recv_process(&info))             // drain every message of this second (already in ID order)
-        loadProcess(&info);
+    // Admit the buffered arrivals only after resource and finish events.
+    // The generator sends the processes in arrival/ID order.
+    for (int i = 0; i < batchCount; i++)
+        loadProcess(&arrivalBatch[i]);
+
+    // Acknowledge this batch, including the final batch or an empty batch.
+    // Once every process has arrived, no more markers or acknowledgments are needed.
+    if (receiving && ipc_sem_op(+1) == -1)
+    {
+        fprintf(stderr, "Arrival acknowledgment failed\n");
+        exit(EXIT_FAILURE);
+    }
 
     /* ---- 3. switch completion / preemption / choosing the next process ---- */
-    if (pending >= 0)                           // a context switch is going on
+    if (dispatchAt >= 0)
     {
-        if (t >= dispatchAt)                    // ...and it ends now
-        {
-            dispatch(pending, t);               // the chosen process gets the CPU
-            pending = -1;                       // the switch is over
-        }
+        if (t < dispatchAt)
+            return;                            // still switching; arrivals have been handled
+
+        dispatchAt = -1;                       // switch ends; select from the current ready queue
     }
-    else if (running >= 0 && shouldTakeCpuAway(t))   // the CPU is busy: should it be taken away?
+    else if (running >= 0 && shouldTakeCpuAway(t))
     {
         stopRunning(t);
         cpuFreed = 1;
     }
 
-    if (running < 0 && pending < 0)             // the CPU is free: choose who runs next
+    if (running < 0 && rq_count() > 0)
     {
-        int next = pickNext(t);                 // best Ready process
-        if (next >= 0)
+        if (cpuFreed && cfg.contextSwitch > 0)
         {
-            rq_remove(next);                     // it leaves the ready queue
-            if (cpuFreed && cfg.contextSwitch > 0)   // CPU went directly from one process to another:
-            {
-                pending = next;                 // ...a context switch happens first (nobody runs)
-                dispatchAt = t + cfg.contextSwitch;
-            }
-            else
-                dispatch(next, t);              // idle CPU (or switch time 0): no overhead
+            dispatchAt = t + cfg.contextSwitch; // leave all candidates in the ready queue
+        }
+        else
+        {
+            int next = pickNext(t);
+            rq_remove(next);
+            dispatch(next, t);
         }
     }
 }
@@ -239,6 +281,16 @@ int main(int argc, char *argv[])
     perf_init(cfg.numProcesses);                // prepare the statistics
 
     pcbs = calloc(cfg.numProcesses, sizeof(PCB));       // PCB table (zero-filled)
+    arrivalBatch = malloc((size_t)cfg.numProcesses * sizeof(ProcessInfo));
+    if (pcbs == NULL || arrivalBatch == NULL)
+    {
+        perror("scheduler allocation");
+        free(pcbs);
+        free(arrivalBatch);
+        logger_close();
+        destroyClk(false);
+        return 1;
+    }
     rq_init(cfg.numProcesses);                          // ready queue (readyqueue.c)
     resourceLines = malloc((cfg.numResources + 1) * sizeof(ResourceInfo));
     hpf_init(cfg.algorithm, pcbs, &arrivedCount, cfg.numResources);   // resource tables (hpf.c)
@@ -256,13 +308,14 @@ int main(int argc, char *argv[])
             usleep(1000);                       // sleep 1 ms instead of burning the CPU
             continue;
         }
-        while (lastTick < now)                  // handle every new second (also any we might have missed)
+        while (lastTick < now && finishedCount < cfg.numProcesses) // handle each new second
             tick(++lastTick);
     }
 
     perf_write("scheduler.perf");               // CPU utilisation, Avg WTA, Avg waiting, Std WTA
     logger_close();                             // close scheduler.log
     hpf_cleanup();                              // resource tables + every process's usage list
+    free(arrivalBatch);                         // free the arrival buffer
     free(pcbs);                                 // free the other tables
     rq_free();
     free(resourceLines);
